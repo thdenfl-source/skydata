@@ -319,5 +319,60 @@ class Whole(unittest.TestCase):
         self.assertFalse(A.good_enough({}))
 
 
+
+
+class ConnectRetry(unittest.TestCase):
+    """첫 접속이 시간 초과면 쉬었다가 다시 — 404 나 붙은 뒤의 실패는 다시 하지 않는다."""
+
+    def test_timeout_then_ok(self):
+        import urllib.error
+        calls, slept = [], []
+
+        def flaky(url):
+            calls.append(url)
+            if len(calls) <= 2:                      # http · https 둘 다 한 차례 시간 초과
+                raise urllib.error.URLError(TimeoutError("timed out"))
+            return b"ok"
+        cli = A.Client(opener=flaky, pause=0, sleep=slept.append)
+        self.assertEqual(cli.get("/x"), "ok")
+        self.assertEqual(slept, [30])
+
+    def test_gives_up(self):
+        import urllib.error
+        slept = []
+
+        def down(url):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        cli = A.Client(opener=down, pause=0, sleep=slept.append)
+        with self.assertRaises(urllib.error.URLError):
+            cli.get("/x")
+        self.assertEqual(slept, [30, 60])
+
+    def test_http_error_not_retried(self):
+        import urllib.error
+        slept = []
+
+        def nf(url):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        cli = A.Client(opener=nf, pause=0, sleep=slept.append)
+        with self.assertRaises(urllib.error.HTTPError):
+            cli.get("/x")
+        self.assertEqual(slept, [])
+
+    def test_no_retry_after_connected(self):
+        slept = []
+        state = {"n": 0}
+
+        def once(url):
+            state["n"] += 1
+            if state["n"] == 1:
+                return b"ok"
+            raise OSError("끊김")
+        cli = A.Client(opener=once, pause=0, sleep=slept.append)
+        cli.get("/a")
+        with self.assertRaises(OSError):
+            cli.get("/b")
+        self.assertEqual(slept, [])
+
 if __name__ == "__main__":
     unittest.main()
