@@ -6,6 +6,11 @@
   AD 2.24 '비행장 관련 차트' 표에 걸린 PDF(비행장도 · 주기장도 · SID · STAR · 계기접근 ·
   시계접근 · 장애물 …)와, 목차에 ENR 6(항로 차트) 페이지가 있으면 거기 걸린 PDF 를 받는다.
   AIM 에서 받는 AIRAC ZIP 과 같은 이름으로 둔다 — 'AD/RKSS/(2-1) AD CHART.pdf'.
+  비행장 글(AD 2.1~2.23 — 위치 · 운영 시간 · 활주로 · 주파수 · 보고지점 · 지역 규정 …)도 함께 둔다 —
+  'AD/RKSS/(TEXT) AD 2 TEXT.pdf'. 사이트는 이 글을 PDF 로 내지 않는다(페이지의 인쇄용 PDF 주소는 404).
+  그래서 차트 표를 보려고 이미 받은 그 비행장 페이지(HTML)를 Chrome(헤드리스)으로 PDF 로 찍는다 —
+  사이트에 더 묻는 것은 페이지 속 그림 · 꾸밈 파일뿐이다. 글이 그대로면(본문 sha1 이 같으면) 다시 찍지 않고 앞 파일을 옮긴다.
+  앱은 이 PDF 를 차트 목록(TEXT)에 두고, 공항 설명창의 '공항 정보(AIP)'(ELEV · 활주로 · 주파수)도 여기서 읽는다.
   앱(shinesong · Flightsimulator 의 CHART 화면 '🔄 차트 갱신')이 charts.json 을 먼저 읽고
   바뀐 PDF 만 raw.githubusercontent.com(CORS 허용)에서 받아 기기에 넣는다.
 
@@ -52,6 +57,11 @@ MAX_BYTES = 95 * 1024 * 1024   # GitHub 한 파일 한계(100MB) 아래
 SAFE_NAME = re.compile(r'[\\:*?"<>|\x00-\x1f]')
 
 PDF_HREF = re.compile(r'href\s*=\s*"([^"]+?\.pdf)"', re.I)
+
+# 비행장 글(AD 2 TEXT) — 차트 목록의 한 줄로 둔다(앱의 _parseChartPath 가 '(TEXT)' 를 번호로 읽는다 · 갈래 TEXT)
+TEXT_NUM, TEXT_NAME = "TEXT", "AD 2 TEXT"
+TEXT_RENDER_S = 120                     # 한 비행장 찍기 한도(초)
+TEXT_PAGE_CSS = "<style>@page{size:A4;margin:10mm}body{-webkit-print-color-adjust:exact;print-color-adjust:exact}</style>"
 
 
 # ── 표에서 PDF 주소 고르기 ─────────────────────────────────────────────
@@ -140,14 +150,70 @@ def _sha1(b):
     return hashlib.sha1(b).hexdigest()
 
 
-def list_charts(cli, base):
-    """목차 → 비행장 페이지들 → 차트 목록. (charts, status)"""
+# ── 비행장 글(AD 2 TEXT) → PDF ─────────────────────────────────────────
+def text_entry(icao, eff):
+    """비행장 글 한 줄 — src 는 그 비행장 eAIP 페이지(앱의 '원문 열기' 주소)"""
+    return {"icao": icao, "num": TEXT_NUM, "name": TEXT_NAME, "file": f"AD/{icao}/({TEXT_NUM}) {TEXT_NAME}.pdf",
+            "src": f"{ROOT}/{eff}-AIRAC/html/eAIP/KR-AD-2.{icao}-en-GB.html", "ver": eff, "kind": "text"}
+
+
+def page_sha1(html):
+    """글이 바뀌었나 — <head>(판 날짜 · 꾸밈) · 스크립트를 빼고 본문만 잰다"""
+    b = re.sub(r"<head\b.*?</head>", "", html or "", flags=re.S | re.I)
+    b = re.sub(r"<script\b.*?</script>", "", b, flags=re.S | re.I)
+    return _sha1(re.sub(r"\s+", " ", b).strip().encode("utf-8"))
+
+
+def print_html(html, base_url):
+    """찍을 HTML — 스크립트를 빼고(펼침 메뉴 · 개정 표시 단추) 그림 · 꾸밈 파일은 사이트 주소에서 읽게 한다"""
+    h = re.sub(r"<script\b.*?</script>", "", html or "", flags=re.S | re.I)
+    h = re.sub(r"<script\b[^>]*/>", "", h, flags=re.I)
+    head = f'<base href="{htmlmod.escape(base_url, quote=True)}">' + TEXT_PAGE_CSS
+    h2, n = re.subn(r"(<head\b[^>]*>)", lambda m: m.group(1) + head, h, count=1, flags=re.I)
+    return h2 if n else head + h
+
+
+def find_chrome():
+    """헤드리스로 PDF 를 찍을 Chrome · Chromium — CHART_CHROME 이 먼저. 없으면 None(글은 건너뛴다)"""
+    for c in [os.environ.get("CHART_CHROME")] + ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]:
+        if c and (os.path.isfile(c) or shutil.which(c)):
+            return c if os.path.isfile(c) else shutil.which(c)
+    return None
+
+
+def chrome_renderer(chrome):
+    """render(html, base_url) → PDF 바이트. 임시 폴더에서 찍고 지운다"""
+    import subprocess
+    import tempfile
+
+    def render(html, base_url):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = os.path.join(td, "page.html"), os.path.join(td, "page.pdf")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(print_html(html, base_url))
+            subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
+                            "--disable-background-networking", "--disable-component-update", "--disable-extensions",
+                            "--no-pdf-header-footer", "--virtual-time-budget=15000", f"--user-data-dir={os.path.join(td, 'prof')}",
+                            f"--print-to-pdf={dst}", "file://" + src],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TEXT_RENDER_S, check=False)
+            if not os.path.isfile(dst):
+                raise RuntimeError("PDF 를 찍지 못했다")
+            with open(dst, "rb") as f:
+                return f.read()
+    return render
+
+
+def list_charts(cli, base, pages=None):
+    """목차 → 비행장 페이지들 → 차트 목록. (charts, status) — pages(dict)를 주면 받은 비행장 페이지(HTML)를 담는다"""
     menu = cli.get(f"{base}/KR-menu-en-GB.html")
     ads = A.menu_aerodromes(menu)
     charts, fail = [], []
     for icao in ads:
         try:
-            charts += ad_charts(cli.get(f"{base}/KR-AD-2.{icao}-en-GB.html"), icao)
+            html = cli.get(f"{base}/KR-AD-2.{icao}-en-GB.html")
+            if pages is not None:
+                pages[icao] = html
+            charts += ad_charts(html, icao)
         except Exception as e:  # noqa: BLE001
             fail.append(f"{icao}:{type(e).__name__}")
     st = {"pages": f"ok {len(ads) - len(fail)}/{len(ads)}" + (f" ({', '.join(fail)})" if fail else "")}
@@ -163,10 +229,11 @@ def list_charts(cli, base):
     return charts, st, len(ads), len(ads) - len(fail)
 
 
-def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False, progress=None):
+def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False, progress=None, render=None):
     """차트 목록을 만들고 PDF 를 out_dir 에 모은다. 바뀐 것이 없으면 (None, eff).
     progress(dict) — 진행 상황(앱 '🔄 차트 갱신' 이 'chart-status' 가지로 본다):
-      state 'listing' → 'fetching'(total · done · need · fetched · failed · bytes · eta_s)"""
+      state 'listing' → 'fetching'(total · done · need · fetched · failed · bytes · eta_s)
+    render(html, base_url) → PDF 바이트 — 주면 비행장 글(AD 2 TEXT)도 PDF 로 둔다(main 은 Chrome 으로 · 없으면 건너뜀)"""
     say = progress or (lambda d: None)
     say({"state": "listing"})
     hist = cli.get(f"{ROOT}/history-en-GB.html")
@@ -183,7 +250,8 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
             pass
     base = f"{ROOT}/{eff}-AIRAC/html/eAIP"
     say({"state": "listing", "published": eff})
-    charts, status, n_ads, n_ok = list_charts(cli, base)
+    pages = {}
+    charts, status, n_ads, n_ok = list_charts(cli, base, pages)
 
     old = {}
     for c in (prev or {}).get("charts", []):
@@ -192,7 +260,13 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
     def _same(c):
         o = old.get((c["icao"], c["num"]))
         return bool(o and o.get("src") == c["src"] and prev_dir and os.path.isfile(os.path.join(prev_dir, o["file"])))
-    need = sum(1 for c in charts if not _same(c))         # 새로 받아야 하는 것(남은 시간을 셈한다)
+    texts = [(text_entry(icao, eff), html) for icao, html in pages.items()] if render else []
+
+    def _text_same(c, h):
+        o = old.get((c["icao"], c["num"]))
+        return bool(o and o.get("html_sha1") == h and prev_dir and os.path.isfile(os.path.join(prev_dir, o["file"])))
+    need = sum(1 for c in charts if not _same(c)) + sum(1 for c, html in texts if not _text_same(c, page_sha1(html)))   # 새로 받거나 찍을 것(남은 시간)
+    total = len(charts) + len(texts)
     os.makedirs(out_dir, exist_ok=True)
     done, fetched, kept, failed, fails, nbytes = [], 0, 0, 0, [], 0
     t0 = time.monotonic()
@@ -200,7 +274,7 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
     def tell(i):
         tried = fetched + failed
         per = (time.monotonic() - t0) / tried if tried else (cli.pause + 1.0)
-        say({"state": "fetching", "published": eff, "total": len(charts), "done": i, "need": need,
+        say({"state": "fetching", "published": eff, "total": total, "done": i, "need": need,
              "fetched": fetched, "failed": failed, "bytes": nbytes, "eta_s": int(max(0, need - tried) * per)})
 
     tell(0)
@@ -236,6 +310,42 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copyfile(src_prev, dst)
                 done.append({**o, "stale": True})
+    # 비행장 글 — 차트 뒤에. 글(본문)이 그대로면 앞 파일을 옮기고, 바뀌었으면 받아 둔 페이지를 PDF 로 찍는다
+    t_new, t_kept, t_fail = 0, 0, 0
+    for j, (c, html) in enumerate(texts):
+        if j % 5 == 0:
+            tell(len(charts) + j)
+        h = page_sha1(html)
+        o = old.get((c["icao"], c["num"]))
+        dst = os.path.join(out_dir, c["file"])
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        src_prev = os.path.join(prev_dir, o["file"]) if (o and prev_dir) else None
+        if _text_same(c, h):
+            shutil.copyfile(src_prev, dst)
+            done.append({**c, "size": o.get("size"), "sha1": o.get("sha1"), "html_sha1": h})
+            t_kept += 1
+            continue
+        try:
+            b = render(html, f"http://aim.koca.go.kr{base}/")
+            if not b or not b.startswith(b"%PDF"):
+                raise ValueError("PDF 아님")
+            if len(b) > MAX_BYTES:
+                raise ValueError("너무 큼")
+            with open(dst, "wb") as f:
+                f.write(b)
+            done.append({**c, "size": len(b), "sha1": _sha1(b), "html_sha1": h})
+            t_new += 1
+            nbytes += len(b)
+        except Exception as e:  # noqa: BLE001
+            t_fail += 1
+            fails.append(f"{c['icao']} (TEXT):{type(e).__name__}")
+            if src_prev and os.path.isfile(src_prev):          # 앞 판 글이라도 남긴다
+                shutil.copyfile(src_prev, os.path.join(out_dir, o["file"]))
+                done.append({**o, "stale": True})
+    if texts:
+        status["text"] = {"made": t_new, "kept": t_kept, "failed": t_fail}
+    elif pages:
+        status["text"] = "건너뜀(Chrome 없음)"
     status.update({"charts": len(done), "fetched": fetched, "kept": kept, "failed": failed,
                    "aerodromes": n_ads, "aerodromes_ok": n_ok, "requests": cli.n})
     if fails:
@@ -285,8 +395,12 @@ def main(argv):
         except Exception:  # noqa: BLE001
             prev = None
     today = dt.datetime.now(dt.timezone.utc).date()
+    chrome = find_chrome()
+    if not chrome:
+        print("Chrome 이 없다 — 비행장 글(AD 2 TEXT)은 건너뛴다", file=sys.stderr)
     out, eff = scrape(A.Client(), today, a.out, prev, a.prev_dir, force=a.force,
-                      progress=(lambda d: write_progress(a.progress, d)) if a.progress else None)
+                      progress=(lambda d: write_progress(a.progress, d)) if a.progress else None,
+                      render=chrome_renderer(chrome) if chrome else None)
     if out is None:
         print(f"AIRAC {eff} — 앞 자료가 같은 판이고 새것이다. 보지 않는다.", file=sys.stderr)
         return 3

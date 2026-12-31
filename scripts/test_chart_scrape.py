@@ -173,6 +173,72 @@ class Scrape(unittest.TestCase):
         self.assertTrue(j["updated"].endswith("Z"))
         self.assertFalse(os.path.exists(pth + ".tmp"))
 
+    def test_ad_text(self):
+        """비행장 글(AD 2 TEXT) — 받아 둔 비행장 페이지를 PDF 로 찍어 차트 목록에 함께 둔다"""
+        made = []
+
+        def render(html, base_url):
+            made.append(base_url)
+            self.assertIn("<html", html.lower())                   # 받아 둔 그 페이지를 찍는다
+            return b"%PDF-1.7\n" + html[:40].encode()
+        log = []
+        cli = A.Client(opener=opener(log), pause=0)
+        d, eff = C.scrape(cli, TODAY, os.path.join(self.tmp, "t"), now=NOW, render=render)
+        tx = [c for c in d["charts"] if c["num"] == "TEXT"]
+        icaos = {c["icao"] for c in d["charts"] if c["icao"] != "ENRT" and c["num"] != "TEXT"}
+        self.assertEqual({c["icao"] for c in tx}, icaos)          # 차트를 찾은 비행장마다 하나
+        t0 = [c for c in tx if c["icao"] == "RKSS"][0]
+        self.assertEqual(t0["file"], "AD/RKSS/(TEXT) AD 2 TEXT.pdf")
+        self.assertEqual(t0["name"], "AD 2 TEXT")
+        self.assertTrue(t0["src"].endswith(f"/{eff}-AIRAC/html/eAIP/KR-AD-2.RKSS-en-GB.html"))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "t", t0["file"])))
+        self.assertEqual(t0["size"], os.path.getsize(os.path.join(self.tmp, "t", t0["file"])))
+        self.assertTrue(t0["html_sha1"] and t0["sha1"])
+        self.assertTrue(all(b.startswith("http://aim.koca.go.kr/eaipPub/Package/") and b.endswith("/html/eAIP/") for b in made))
+        self.assertEqual(d["status"]["text"], {"made": len(tx), "kept": 0, "failed": 0})
+        # 비행장 페이지는 차트 표를 볼 때 한 번만 받는다(글 때문에 더 묻지 않는다)
+        self.assertEqual(sum(1 for u in log if "KR-AD-2.RKSS-en-GB.html" in u), 1)
+
+        # 다음 날 — 글이 그대로면 다시 찍지 않고 앞 파일을 옮긴다(sha1 그대로 → 앱이 다시 받지 않는다)
+        made.clear()
+        d2, _, _ = self.run1("t2", prev=d, prev_dir=os.path.join(self.tmp, "t"), now=NOW + dt.timedelta(days=1))
+        self.assertEqual(d2["status"].get("text"), "건너뜀(Chrome 없음)")   # render 없이 돌리면 건너뛴다
+        log = []
+        cli = A.Client(opener=opener(log), pause=0)
+        d3, _ = C.scrape(cli, TODAY, os.path.join(self.tmp, "t3"), d, os.path.join(self.tmp, "t"),
+                         now=NOW + dt.timedelta(days=1), render=render)
+        self.assertEqual(made, [])
+        self.assertEqual(d3["status"]["text"], {"made": 0, "kept": len(tx), "failed": 0})
+        t3 = [c for c in d3["charts"] if c["icao"] == "RKSS" and c["num"] == "TEXT"][0]
+        self.assertEqual(t3["sha1"], t0["sha1"])
+
+        # 글이 바뀌면 그 비행장만 다시 찍는다 · 찍기가 실패하면 앞 판 글을 남긴다
+        prev = json.loads(json.dumps(d))
+        for c in prev["charts"]:
+            if c["num"] == "TEXT" and c["icao"] == "RKSS":
+                c["html_sha1"] = "old"
+
+        def flaky(html, base_url):
+            raise RuntimeError("찍기 실패")
+        d4, _ = C.scrape(A.Client(opener=opener([]), pause=0), TODAY, os.path.join(self.tmp, "t4"), prev,
+                         os.path.join(self.tmp, "t"), now=NOW + dt.timedelta(days=1), render=flaky)
+        self.assertEqual(d4["status"]["text"]["failed"], 1)
+        self.assertEqual(d4["status"]["text"]["kept"], len(tx) - 1)
+        st = [c for c in d4["charts"] if c.get("stale")]
+        self.assertEqual([c["icao"] for c in st], ["RKSS"])
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "t4", st[0]["file"])))
+
+    def test_text_helpers(self):
+        h = page("KR-AD-2.RKSS-en-GB.html")
+        # 판 날짜 · 스크립트(머리)만 바뀌면 같은 글
+        h2 = re.sub(r'(<meta name="EM.year" content=")\d+', r"\g<1>2099", h)
+        self.assertEqual(C.page_sha1(h), C.page_sha1(h2))
+        self.assertNotEqual(C.page_sha1(h), C.page_sha1(h.replace("RUNWAY", "RUNWAX", 1)))
+        p = C.print_html(h, "http://aim.koca.go.kr/eaipPub/Package/2026-12-23-AIRAC/html/eAIP/")
+        self.assertNotIn("<script", p.lower())
+        self.assertIn('<base href="http://aim.koca.go.kr/eaipPub/Package/2026-12-23-AIRAC/html/eAIP/">', p)
+        self.assertIn("@page{size:A4", p)
+
     def test_good_enough(self):
         d, _, _ = self.run1("a")
         # fixtures 에는 비행장 페이지가 4곳뿐이라 목차 19곳의 절반이 안 된다 → 올리지 않는다

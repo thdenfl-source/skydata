@@ -8,6 +8,8 @@
 # · 하루 한 번 깬다(01:17 UTC — AIRAC 이 0000 UTC 에 바뀌고 eAIP 수집(00:47) 뒤).
 #   같은 판을 하루 안에 이미 올렸으면 판 목록 한 번만 보고 끝낸다.
 # · 그 밖에는 목차 · 비행장 19곳 · ENR 6 을 보고, 주소(판)가 바뀐 PDF 만 받는다(요청 사이 2초).
+# · 비행장 글(AD 2.1~2.23)은 사이트가 PDF 로 내지 않는다 — 받아 둔 비행장 페이지를 Chrome(러너에 있는 google-chrome ·
+#   헤드리스)으로 찍어 'AD/RKSS/(TEXT) AD 2 TEXT.pdf' 로 둔다. 글이 그대로면 다시 찍지 않는다.
 #   처음 한 번은 다 받으므로 15분 남짓 걸린다.
 # · 쓸 만하지 않으면(비행장 절반 미만 · 차트 40개 미만 · 실패 1/5 이상) 올리지 않는다.
 # · 'chart-data' 가지는 늘 커밋 하나만 둔다. main 과 Pages 배포는 건드리지 않는다.
@@ -53,6 +55,9 @@ jobs:
 
       - name: 수집기 단위 검사(사이트를 부르지 않는다)
         run: python3 -m unittest scripts/test_chart_scrape.py
+
+      - name: 비행장 글을 찍을 Chrome 확인(없으면 글만 건너뛴다)
+        run: (google-chrome --version || chromium --version || echo "Chrome 없음") 2>/dev/null
 
       - name: 받아서 chart-data 가지에 올리기
         env:
