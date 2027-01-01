@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -238,6 +239,60 @@ class Scrape(unittest.TestCase):
         self.assertNotIn("<script", p.lower())
         self.assertIn('<base href="http://aim.koca.go.kr/eaipPub/Package/2026-12-23-AIRAC/html/eAIP/">', p)
         self.assertIn("@page{size:A4", p)
+
+    def test_big_split(self):
+        """95MB 넘는 PDF(장애물 차트 TYPE A 135 · 196MB)는 조각으로 — 원본 그대로 이어 붙일 수 있게"""
+        keep = (C.MAX_BYTES, C.PART_BYTES, C.MAX_TOTAL)
+        try:
+            big = "(2-11) AD OBSTACLE CHART TYPE B.pdf"
+            def op(log):
+                base = opener(log)
+                def _o(url):
+                    if url.lower().endswith(".pdf") and "OBSTACLE" in urllib.parse.unquote(url):
+                        return b"%PDF-1.6\n" + bytes(range(256)) * 3        # 큰 차트(775바이트)
+                    return base(url)
+                return _o
+            C.MAX_BYTES, C.PART_BYTES, C.MAX_TOTAL = 500, 300, 10 ** 6
+            log = []
+            d, _ = C.scrape(A.Client(opener=op(log), pause=0), TODAY, os.path.join(self.tmp, "s"), now=NOW)
+            bigs = [c for c in d["charts"] if c.get("parts")]
+            self.assertTrue(bigs)
+            c0 = bigs[0]
+            self.assertEqual(c0["parts"], 3)                               # 775 = 300 + 300 + 175
+            root = os.path.join(self.tmp, "s")
+            self.assertFalse(os.path.exists(os.path.join(root, c0["file"])))   # 온전한 파일은 두지 않는다(GitHub 한계)
+            parts = C.part_files(c0)
+            self.assertEqual(parts, [c0["file"] + ".part1", c0["file"] + ".part2", c0["file"] + ".part3"])
+            whole = b""
+            for f in parts:
+                with open(os.path.join(root, f), "rb") as fh:
+                    whole += fh.read()
+            self.assertEqual(len(whole), c0["size"])
+            self.assertEqual(C._sha1(whole), c0["sha1"])
+            self.assertTrue(whole.startswith(b"%PDF-1.6"))
+            self.assertTrue(all(os.path.getsize(os.path.join(root, f)) <= C.PART_BYTES for f in parts))
+            small = [c for c in d["charts"] if not c.get("parts")][0]
+            self.assertTrue(os.path.isfile(os.path.join(root, small["file"])))
+            self.assertEqual(d["status"]["failed"], 0)
+            # 다음 날 — 조각도 받지 않고 옮긴다
+            log2 = []
+            d2, _ = C.scrape(A.Client(opener=op(log2), pause=0), TODAY, os.path.join(self.tmp, "s2"), d, root, now=NOW + dt.timedelta(days=1))
+            self.assertEqual(d2["status"]["fetched"], 0)
+            c2 = [c for c in d2["charts"] if c["file"] == c0["file"]][0]
+            self.assertEqual((c2["parts"], c2["sha1"]), (3, c0["sha1"]))
+            self.assertTrue(all(os.path.isfile(os.path.join(self.tmp, "s2", f)) for f in parts))
+            # 한도(MAX_TOTAL)를 넘으면 받지 않고 까닭을 적는다 — 앞 판 조각은 남긴다
+            C.MAX_TOTAL = 700
+            prev = json.loads(json.dumps(d))
+            for c in prev["charts"]:
+                if c.get("parts"):
+                    c["src"] = c["src"].replace("/Package/", "/Package/OLD-")
+            d3, _ = C.scrape(A.Client(opener=op([]), pause=0), TODAY, os.path.join(self.tmp, "s3"), prev, root, now=NOW, force=True)
+            self.assertTrue(any("너무 큼" in f for f in d3["status"]["fail"]))
+            st = [c for c in d3["charts"] if c.get("stale")]
+            self.assertTrue(st and all(os.path.isfile(os.path.join(self.tmp, "s3", f)) for c in st for f in C.part_files(c)))
+        finally:
+            C.MAX_BYTES, C.PART_BYTES, C.MAX_TOTAL = keep
 
     def test_good_enough(self):
         d, _, _ = self.run1("a")

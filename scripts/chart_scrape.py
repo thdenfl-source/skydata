@@ -34,6 +34,7 @@
                   "src": "/eaipPub/Package/2026-09-30-AIRAC/pdf/AD/RKSS/(2-1) AD CHART.pdf",
                   "ver": "2026-09-30-AIRAC", "size": 123456, "sha1": "…" }, … ],
     "status": { "pages": "ok 19/19", "charts": 270, "fetched": 12, "kept": 258, "failed": 0, … } }
+  95MB 가 넘는 PDF 는 'file.part1 · part2 …'(90MB 씩)로 나눠 두고 "parts": 조각 수를 적는다(size · sha1 은 온전한 파일).
   종료 코드: 0 올려도 됨 · 2 쓸 만하지 않음(올리지 않는다) · 3 바뀐 것 없음
 """
 import datetime as dt
@@ -53,7 +54,9 @@ import aip_scrape as A  # noqa: E402  — 같은 받기(Client) · 판 고르기
 
 ROOT = A.ROOT
 FRESH_HOURS = 20       # 같은 AIRAC 이면 이만큼 안에는 다시 보지 않는다(하루 한 번 깬다)
-MAX_BYTES = 95 * 1024 * 1024   # GitHub 한 파일 한계(100MB) 아래
+MAX_BYTES = 95 * 1024 * 1024   # GitHub 한 파일 한계(100MB) 아래 — 이보다 크면 조각으로 나눠 둔다
+PART_BYTES = 90 * 1024 * 1024  # 조각 하나(…pdf.part1 · part2 …) — 앱이 받아 차례로 이어 붙인다(charts.json "parts")
+MAX_TOTAL = 480 * 1024 * 1024  # 한 차트 한도(이보다 크면 받지 않는다 — 폰에서 열 수 없는 크기)
 SAFE_NAME = re.compile(r'[\\:*?"<>|\x00-\x1f]')
 
 PDF_HREF = re.compile(r'href\s*=\s*"([^"]+?\.pdf)"', re.I)
@@ -148,6 +151,42 @@ def get_bytes(cli, path):
 
 def _sha1(b):
     return hashlib.sha1(b).hexdigest()
+
+
+# ── 큰 PDF 는 조각으로 ─────────────────────────────────────────────────
+# 장애물 차트(TYPE A)는 한 장이 100MB 를 넘기도 한다(RKPK 2-7 · 196MB, RKPU 2-3 · 135MB — 벡터 선이 많다).
+# GitHub 는 100MB 넘는 파일을 받지 않는다. 원본을 고치지 않고(화질 그대로) 'file.part1 · part2 …' 로 나눠 두고
+# charts.json 에 "parts": 조각 수를 적는다. size · sha1 은 이어 붙인 온전한 파일의 것이다.
+def part_files(c):
+    """이 차트가 실제로 놓인 파일들(가지 안 경로)"""
+    n = int(c.get("parts") or 0)
+    return [f"{c['file']}.part{i}" for i in range(1, n + 1)] if n > 1 else [c["file"]]
+
+
+def _have(d, c):
+    return bool(d) and all(os.path.isfile(os.path.join(d, f)) for f in part_files(c))
+
+
+def _copy(src_dir, dst_dir, c):
+    for f in part_files(c):
+        dst = os.path.join(dst_dir, f)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(src_dir, f), dst)
+
+
+def write_pdf(out_dir, c, b):
+    """PDF 를 두고 목록에 더할 값을 돌려준다 — 크면 조각으로({"parts": n})"""
+    dst = os.path.join(out_dir, c["file"])
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if len(b) <= MAX_BYTES:
+        with open(dst, "wb") as f:
+            f.write(b)
+        return {}
+    n = (len(b) + PART_BYTES - 1) // PART_BYTES
+    for i in range(n):
+        with open(f"{dst}.part{i + 1}", "wb") as f:
+            f.write(b[i * PART_BYTES:(i + 1) * PART_BYTES])
+    return {"parts": n}
 
 
 # ── 비행장 글(AD 2 TEXT) → PDF ─────────────────────────────────────────
@@ -259,12 +298,12 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
 
     def _same(c):
         o = old.get((c["icao"], c["num"]))
-        return bool(o and o.get("src") == c["src"] and prev_dir and os.path.isfile(os.path.join(prev_dir, o["file"])))
+        return bool(o and o.get("src") == c["src"] and _have(prev_dir, o))
     texts = [(text_entry(icao, eff), html) for icao, html in pages.items()] if render else []
 
     def _text_same(c, h):
         o = old.get((c["icao"], c["num"]))
-        return bool(o and o.get("html_sha1") == h and prev_dir and os.path.isfile(os.path.join(prev_dir, o["file"])))
+        return bool(o and o.get("html_sha1") == h and _have(prev_dir, o))
     need = sum(1 for c in charts if not _same(c)) + sum(1 for c, html in texts if not _text_same(c, page_sha1(html)))   # 새로 받거나 찍을 것(남은 시간)
     total = len(charts) + len(texts)
     os.makedirs(out_dir, exist_ok=True)
@@ -282,33 +321,26 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
         if i and i % 5 == 0:
             tell(i)
         o = old.get((c["icao"], c["num"]))
-        dst = os.path.join(out_dir, c["file"])
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        src_prev = os.path.join(prev_dir, o["file"]) if (o and prev_dir) else None
-        if o and o.get("src") == c["src"] and src_prev and os.path.isfile(src_prev):
-            shutil.copyfile(src_prev, dst)                 # 안 바뀜 — 앞 파일을 그대로(같은 내용 · 같은 git blob)
-            done.append({**c, "size": o.get("size"), "sha1": o.get("sha1")})
+        if _same(c):
+            _copy(prev_dir, out_dir, o)                    # 안 바뀜 — 앞 파일(조각)을 그대로(같은 내용 · 같은 git blob)
+            done.append({**c, "size": o.get("size"), "sha1": o.get("sha1"), **({"parts": o["parts"]} if o.get("parts") else {})})
             kept += 1
             continue
         try:
             b = get_bytes(cli, c["src"])
             if not b.startswith(b"%PDF"):
                 raise ValueError("PDF 아님")
-            if len(b) > MAX_BYTES:
-                raise ValueError("너무 큼")
-            with open(dst, "wb") as f:
-                f.write(b)
-            done.append({**c, "size": len(b), "sha1": _sha1(b)})
+            if len(b) > MAX_TOTAL:
+                raise ValueError(f"너무 큼 {len(b) // 1048576}MB")
+            extra = write_pdf(out_dir, c, b)
+            done.append({**c, "size": len(b), "sha1": _sha1(b), **extra})
             fetched += 1
             nbytes += len(b)
         except Exception as e:  # noqa: BLE001
             failed += 1
-            fails.append(f"{c['icao']} ({c['num']}):{type(e).__name__}")
-            if src_prev and os.path.isfile(src_prev):          # 앞 판 파일이라도 남긴다
-                if o["file"] != c["file"]:
-                    dst = os.path.join(out_dir, o["file"])
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copyfile(src_prev, dst)
+            fails.append(f"{c['icao']} ({c['num']}):{type(e).__name__}" + (f" {e}" if isinstance(e, ValueError) else ""))
+            if o and _have(prev_dir, o):                       # 앞 판 파일이라도 남긴다
+                _copy(prev_dir, out_dir, o)
                 done.append({**o, "stale": True})
     # 비행장 글 — 차트 뒤에. 글(본문)이 그대로면 앞 파일을 옮기고, 바뀌었으면 받아 둔 페이지를 PDF 로 찍는다
     t_new, t_kept, t_fail = 0, 0, 0
@@ -319,9 +351,8 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
         o = old.get((c["icao"], c["num"]))
         dst = os.path.join(out_dir, c["file"])
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        src_prev = os.path.join(prev_dir, o["file"]) if (o and prev_dir) else None
         if _text_same(c, h):
-            shutil.copyfile(src_prev, dst)
+            _copy(prev_dir, out_dir, o)
             done.append({**c, "size": o.get("size"), "sha1": o.get("sha1"), "html_sha1": h})
             t_kept += 1
             continue
@@ -339,8 +370,8 @@ def scrape(cli, today, out_dir, prev=None, prev_dir=None, now=None, force=False,
         except Exception as e:  # noqa: BLE001
             t_fail += 1
             fails.append(f"{c['icao']} (TEXT):{type(e).__name__}")
-            if src_prev and os.path.isfile(src_prev):          # 앞 판 글이라도 남긴다
-                shutil.copyfile(src_prev, os.path.join(out_dir, o["file"]))
+            if o and _have(prev_dir, o):                       # 앞 판 글이라도 남긴다
+                _copy(prev_dir, out_dir, o)
                 done.append({**o, "stale": True})
     if texts:
         status["text"] = {"made": t_new, "kept": t_kept, "failed": t_fail}
