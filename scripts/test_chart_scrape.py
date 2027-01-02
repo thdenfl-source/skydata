@@ -294,6 +294,20 @@ class Scrape(unittest.TestCase):
         finally:
             C.MAX_BYTES, C.PART_BYTES, C.MAX_TOTAL = keep
 
+    def test_shrunk(self):
+        """사이트 구조 변화 의심 — 앞 판보다 크게 줄면 올리지 않는다(까닭을 남긴다)"""
+        def mk(spec):
+            return {"charts": [{"icao": ic, "num": str(i)} for ic, n in spec.items() for i in range(n)]}
+        prev = mk({"RKSS": 20, "RKSI": 20, "RKPC": 10})
+        self.assertIsNone(C.shrunk(mk({"RKSS": 18, "RKSI": 20, "RKPC": 9}), prev))        # AIRAC 로 몇 장 빠짐 — 괜찮다
+        self.assertIsNone(C.shrunk(mk({"RKSS": 20}), None))                                # 앞 판 없음
+        self.assertIn("크게 줄었", C.shrunk(mk({"RKSS": 10, "RKSI": 10, "RKPC": 10}), prev))   # 50 → 30
+        self.assertIn("RKPC", C.shrunk(mk({"RKSS": 22, "RKSI": 22}), prev))                 # 한 비행장이 통째로 사라짐
+        # 비행장 글(TEXT)은 세지 않는다
+        t = mk({"RKSS": 20, "RKSI": 20, "RKPC": 10})
+        t["charts"] += [{"icao": "RKSS", "num": "TEXT"}] * 30
+        self.assertIsNone(C.shrunk(mk({"RKSS": 20, "RKSI": 20, "RKPC": 10}), t))
+
     def test_good_enough(self):
         d, _, _ = self.run1("a")
         # fixtures 에는 비행장 페이지가 4곳뿐이라 목차 19곳의 절반이 안 된다 → 올리지 않는다

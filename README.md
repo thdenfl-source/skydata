@@ -15,4 +15,5 @@ SkyCompass 앱(비공개 저장소 `thdenfl-source/Map`)이 읽는 **공개 자�
 - 자료 가지는 늘 커밋 하나만 둡니다(매번 새로 만들어 덮어씁니다). `main` 에는 수집기만 둡니다.
 - ATIS 를 모을 공항은 `data/airports_kr.json` 입니다. 앱의 공항 목록(`js/04-map.js` `AIRPORTS_KR`)을 바꾸면 함께 고칩니다.
 - 낙뢰는 저장소 Settings → Secrets and variables → Actions 에 `KMA_AUTHKEY`(기상청 API 허브 인증키)를 넣어야 모입니다. 없으면 나머지만 올립니다.
+- 파일마다의 열쇠와 뜻은 [`docs/data-format.md`](docs/data-format.md)에 있습니다(바꿀 때 앱도 함께).
 - 수집기 단위 검사: `python3 -m unittest scripts/test_*.py` (바깥 사이트를 부르지 않습니다).

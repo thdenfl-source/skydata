@@ -10,7 +10,7 @@
 #    '이번 수집 실패(사유)' 를 보여 준다. 상태: starting → listing → fetching → done | failed
 #
 #   CHART_REMOTE — 올릴 곳(기본: 이 저장소). 시험할 때 바꾼다.
-#   CHART_FORCE=1 — 같은 판이어도 다시 본다(수동 실행에서)
+#   CHART_FORCE=1 — 같은 판이어도 다시 본다(수동 실행에서) · CHART_ALLOW_SHRINK=1 — 차트가 크게 줄어도 올린다
 #   CHART_SCRAPE — 수집기 대신 돌릴 것(시험용) · CHART_TICK — 진행 올리는 간격(초, 기본 30)
 set -u
 cd "$(dirname "$0")/.."
@@ -19,7 +19,7 @@ remote=${CHART_REMOTE:-"https://x-access-token:${TOKEN}@github.com/${GITHUB_REPO
 G=(git --git-dir=chart.git)
 BOT=(-c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com")
 
-rm -rf chart.git chart.prev chart.out chart.idx chart.progress.json chart.progress.json.tmp chart.st.json
+rm -rf chart.git chart.prev chart.out chart.idx chart.progress.json chart.progress.json.tmp chart.st.json chart.shrunk.txt
 git init -q --bare chart.git
 mkdir -p chart.prev
 
@@ -49,6 +49,19 @@ for f in ("chart.out/charts.json", "chart.prev/charts.json"):     # 새로 올�
             break
         except Exception:
             pass
+# 저장소 크기 — 차트가 쌓이면 GitHub 권장 크기(몇 GB)에 가까워진다. 3GB 를 넘으면 앱 관리자 화면에 경고로 보인다.
+# (자료 가지는 커밋 하나지만, 덮어쓴 옛 PDF 는 GitHub 가 정리하기 전까지 크기에 남는다)
+repo, tok = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("TOKEN")
+if repo and tok and not os.environ.get("CHART_REMOTE"):
+    try:
+        import urllib.request
+        rq = urllib.request.Request(f"https://api.github.com/repos/{repo}", headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json"})
+        kb = json.load(urllib.request.urlopen(rq, timeout=15)).get("size") or 0
+        d["repo_mb"] = round(kb / 1024)
+        if d["repo_mb"] > 3000:
+            d["repo_warn"] = f"저장소가 {d['repo_mb']} MB 입니다 — GitHub 권장 크기(5GB)에 가까워지고 있습니다"
+    except Exception:
+        pass
 print(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
 PY
   push_status chart.st.json || echo "상태 올리기 실패(차트 자료와는 상관없다)"
@@ -95,6 +108,7 @@ fi
 if [ "$rc" -ne 0 ]; then
   case "$rc" in
     2) why="받은 차트가 너무 적어 올리지 않았습니다(사이트 응답 이상)" ;;
+    4) why="$(cat chart.shrunk.txt 2>/dev/null || echo 차트가 크게 줄었습니다) — 사이트 구조 변화 의심, 앞 자료를 그대로 둡니다(맞으면 '줄어도 올리기'로 다시 돌리기)" ;;
     124) why="시간 안에 끝나지 않았습니다(사이트가 느림)" ;;
     *) why="사이트에 연결하지 못했습니다" ;;
   esac
