@@ -35,7 +35,7 @@
                   "ver": "2026-09-30-AIRAC", "size": 123456, "sha1": "…" }, … ],
     "status": { "pages": "ok 19/19", "charts": 270, "fetched": 12, "kept": 258, "failed": 0, … } }
   95MB 가 넘는 PDF 는 'file.part1 · part2 …'(90MB 씩)로 나눠 두고 "parts": 조각 수를 적는다(size · sha1 은 온전한 파일).
-  종료 코드: 0 올려도 됨 · 2 쓸 만하지 않음(올리지 않는다) · 3 바뀐 것 없음
+  종료 코드: 0 올려도 됨 · 2 쓸 만하지 않음(올리지 않는다) · 3 바뀐 것 없음 · 4 앞 판보다 크게 줄었음(구조 변화 의심)
 """
 import datetime as dt
 import hashlib
@@ -409,6 +409,29 @@ def good_enough(d):
         return False
 
 
+def shrunk(d, prev):
+    """사이트 구조가 바뀐 듯한가 — 앞 판보다 차트가 크게 줄었으면 까닭(글)을, 아니면 None.
+    AIRAC 이 바뀌어 차트 몇 장이 빠지는 것은 흔하다. 그러나 전체가 30% 넘게 줄거나,
+    앞 판에 차트가 5장 이상 있던 비행장에서 모두 사라지면 페이지 꼴이 바뀐 것으로 본다(올리지 않는다).
+    비행장 글(TEXT)은 세지 않는다(Chrome 이 없으면 빠지므로)."""
+    if not prev or not prev.get("charts"):
+        return None
+    def count(x):
+        n = {}
+        for c in x.get("charts", []):
+            if c.get("num") != TEXT_NUM:
+                n[c["icao"]] = n.get(c["icao"], 0) + 1
+        return n
+    a, b = count(prev), count(d)
+    ta, tb = sum(a.values()), sum(b.values())
+    if ta >= 20 and tb * 10 < ta * 7:
+        return f"차트 수가 앞 판보다 크게 줄었습니다({ta} → {tb})"
+    gone = sorted(k for k, v in a.items() if v >= 5 and not b.get(k))
+    if gone:
+        return "비행장 차트가 모두 사라졌습니다(" + " · ".join(gone) + ")"
+    return None
+
+
 def main(argv):
     import argparse
     ap = argparse.ArgumentParser()
@@ -436,7 +459,15 @@ def main(argv):
         print(f"AIRAC {eff} — 앞 자료가 같은 판이고 새것이다. 보지 않는다.", file=sys.stderr)
         return 3
     print(json.dumps(out["status"], ensure_ascii=False), file=sys.stderr)
-    return 0 if good_enough(out) else 2
+    if not good_enough(out):
+        return 2
+    why = None if os.environ.get("CHART_ALLOW_SHRINK") == "1" else shrunk(out, prev)
+    if why:                                    # 사이트 구조 변화 의심 — 앞 자료를 그대로 두고 까닭을 남긴다
+        print("올리지 않음 — " + why, file=sys.stderr)
+        with open(os.path.join(a.out, "..", "chart.shrunk.txt"), "w", encoding="utf-8") as f:
+            f.write(why)
+        return 4
+    return 0
 
 
 if __name__ == "__main__":
