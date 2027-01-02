@@ -43,6 +43,7 @@ import math
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from html.parser import HTMLParser
 
@@ -52,6 +53,7 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/126.0 Safari/537.36 (+https://github.com/thdenfl-source/Map)")
 PAUSE = 2.0          # 요청 사이 쉼(초)
 FRESH_DAYS = 7       # 같은 판이면 이 기간 안에는 다시 받지 않는다
+CONNECT_WAITS = (30, 60)  # 첫 접속이 시간 초과 · 연결 오류로 실패하면 이만큼 쉬고 다시(초)
 FT = 3.28084
 
 
@@ -59,11 +61,13 @@ FT = 3.28084
 class Client:
     """http 가 먼저 — 이 사이트는 https(443)가 끊기는 일이 잦다."""
 
-    def __init__(self, opener=None, pause=PAUSE):
+    def __init__(self, opener=None, pause=PAUSE, waits=CONNECT_WAITS, sleep=time.sleep):
         self.base = None
         self.pause = pause
         self.n = 0
         self.open = opener or self._open
+        self.waits = tuple(waits)
+        self.sleep = sleep
 
     @staticmethod
     def _open(url):
@@ -75,15 +79,32 @@ class Client:
         if self.n and self.pause:
             time.sleep(self.pause)
         self.n += 1
-        err = None
-        for b in ([self.base] if self.base else list(HOSTS)):
-            try:
-                body = self.open(b + path)
-                self.base = b
-                return body.decode("utf-8", "replace")
-            except Exception as e:  # noqa: BLE001
-                err = e
-        raise err
+        # 사이트가 잠깐 안 받는 때가 있다(12/20 · 12/22 · 12/25 첫 접속 시간 초과).
+        # 아직 붙은 적이 없을 때만, 시간 초과 · 연결 오류면 쉬었다가 다시 해 본다.
+        # 404 같은 HTTP 오류나 이미 붙은 뒤의 실패는 지금처럼 바로 넘긴다.
+        waits = () if self.base else self.waits
+        for i in range(len(waits) + 1):
+            err = None
+            for b in ([self.base] if self.base else list(HOSTS)):
+                try:
+                    body = self.open(b + path)
+                    self.base = b
+                    return body.decode("utf-8", "replace")
+                except Exception as e:  # noqa: BLE001
+                    err = e
+            if i == len(waits) or not _transient(err):
+                raise err
+            print(f"접속 안 됨({type(err).__name__}) — {waits[i]}초 뒤 다시", file=sys.stderr)
+            self.sleep(waits[i])
+
+
+def _transient(e):
+    """시간 초과 · 연결 끊김처럼 잠깐 뒤 다시 해 볼 만한 오류인가."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, urllib.error.URLError):
+        e = e.reason
+    return isinstance(e, (TimeoutError, ConnectionError, OSError))
 
 
 # ── HTML 표 풀기 ──────────────────────────────────────────────────────
